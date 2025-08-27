@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: achraxctl \"command text\"" >&2
+  exit 1
+fi
+
+CMD="$*"
+SOCK="${ACHRAX_CTL_SOCK:-/run/achrax/ctl.sock}"
+
+python3 - "$CMD" "$SOCK" <<'PY'
+import os, sys, socket
+cmd = sys.argv[1].encode()
+sock_path = sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.connect(sock_path)
+s.send(cmd)
+print("sent:", cmd.decode())
+PY
+
+
+

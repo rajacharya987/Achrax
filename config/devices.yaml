@@ -1,0 +1,15 @@
+cpu:
+  governor: schedutil
+gpu:
+  vendor: auto
+network:
+  wifi:
+    interface: wlan0
+    managed: true
+storage:
+  snapshots:
+    backend: btrfs
+    path: /achrax/snapshots
+
+
+

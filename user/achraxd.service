@@ -1,0 +1,35 @@
+[Unit]
+Description=Achrax Daemon
+After=network.target
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=/usr/local/lib/achrax
+Environment=ACHRAX_LOG_DIR=/var/lib/achrax/logs
+Environment=ACHRAX_CTL_SOCK=/run/achrax/ctl.sock
+Environment=ACHRAX_HELPERS_DIR=/usr/local/lib/achrax/helpers
+ExecStart=/usr/local/bin/achraxd
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/var/lib/achrax /var/lib/achrax/logs
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallFilter=@system-service @basic-io @network-io
+SystemCallFilter=~@privileged @raw-io @mount @module @obsolete
+RemoveIPC=yes
+RuntimeDirectory=achrax
+RuntimeDirectoryMode=0777
+
+[Install]
+WantedBy=multi-user.target

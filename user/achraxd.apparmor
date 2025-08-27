@@ -1,0 +1,22 @@
+# AppArmor profile for Achrax daemon
+# Load with: sudo apparmor_parser -r -W /home/dedsec/Downloads/kernel/user/achraxd.apparmor
+profile achraxd /home/dedsec/Downloads/kernel/user/achraxd {
+  # Include common abstractions
+  #include <abstractions/base>
+  # Netlink access
+  network netlink,
+  network unix,
+
+  # File access
+  /home/dedsec/Downloads/kernel/user/achraxd rix,
+  /home/dedsec/Downloads/kernel/user/helpers/** rix,
+  /home/dedsec/Downloads/kernel/logs/** rwk,
+  /etc/hostname r,
+  /sys/** rwk,
+  /proc/** r,
+
+  # Deny dangerous areas
+  deny /root/** rwk,
+  deny /etc/shadow r,
+}
+

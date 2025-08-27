@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+import os
+import socket
+import struct
+import sys
+import time
+import subprocess
+import shlex
+import re
+import json
+from pathlib import Path
+from datetime import datetime
+try:
+    from policy import decide
+except Exception:
+    def decide(helper: str):
+        # Safe fallback: default medium risk allow; high-risk ask
+        high = {"firmware_safe_update.sh", "snapshot_rollback.sh"}
+        if helper in high:
+            return ("ask", 90)
+        return ("allow", 50)
+
+ACHRAX_NETLINK = 31
+ROOT = "/home/dedsec/Downloads/kernel"
+LOG_DIR = os.environ.get("ACHRAX_LOG_DIR", f"{ROOT}/logs")
+HELPERS = os.environ.get("ACHRAX_HELPERS_DIR", "/usr/local/lib/achrax/helpers")
+SOCKET_PATH = os.environ.get("ACHRAX_CTL_SOCK", "/run/achrax/ctl.sock")
+
+metrics = {
+    "commands_total": 0,
+    "commands_unrecognized": 0,
+    "helpers_executed": 0,
+    "helper_failures": 0,
+}
+
+def netlink_socket():
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, ACHRAX_NETLINK)
+    s.bind((os.getpid(), 0))
+    return s
+
+def send_msg(sock, msg: bytes):
+    header = struct.pack("=IHHII", 16 + len(msg), 0, 0, 0, os.getpid())
+    sock.send(header + msg + b"\x00")
+
+def recv_msg(sock):
+    data = sock.recv(65536)
+    payload = data[16:]
+    return payload.rstrip(b"\x00").decode(errors="replace")
+
+def now_iso():
+    return datetime.utcnow().isoformat() + "Z"
+
+def log_json(fp, level, event, **fields):
+    record = {"ts": now_iso(), "level": level, "event": event}
+    record.update(fields)
+    fp.write(json.dumps(record) + "\n")
+
+def run_helper(jsonlog, name, args):
+    script = f"{HELPERS}/{name}"
+    if not os.path.exists(script):
+        log_json(jsonlog, "error", "helper_missing", helper=name)
+        metrics["helper_failures"] += 1
+        return 127, "helper not found"
+    decision, risk = decide(name)
+    log_json(jsonlog, "info", "policy_decision", helper=name, decision=decision, risk=risk)
+    if decision == "ask":
+        log_json(jsonlog, "warn", "policy_blocked_pending_confirmation", helper=name)
+        return 0, "blocked"
+    cmd = [script] + args
+    log_json(jsonlog, "info", "helper_exec", helper=name, args=args)
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        metrics["helpers_executed"] += 1
+        if cp.returncode != 0:
+            metrics["helper_failures"] += 1
+        if cp.stdout:
+            log_json(jsonlog, "info", "helper_stdout", helper=name, out=cp.stdout.strip())
+        if cp.stderr:
+            log_json(jsonlog, "warn", "helper_stderr", helper=name, err=cp.stderr.strip())
+        return cp.returncode, cp.stdout.strip()
+    except Exception as e:
+        metrics["helper_failures"] += 1
+        log_json(jsonlog, "error", "helper_exec_error", helper=name, error=str(e))
+        return 1, str(e)
+
+COMMANDS = {
+    "disable wifi": ("rfkill_toggle.sh", lambda a: ["off"]),
+    "enable wifi": ("rfkill_toggle.sh", lambda a: ["on"]),
+}
+
+RE_PATTERNS = [
+    (re.compile(r"^rename\s+system\s+to\s+(.+)$", re.I), "set_hostname.sh"),
+    (re.compile(r"^set\s*cpu\s*governor\s*to\s*(performance|powersave|schedutil)$", re.I), "cpu_governor.sh"),
+    (re.compile(r"^create\s+snapshot(?:\s+(\S+))?$", re.I), "snapshot_create.sh"),
+    (re.compile(r"^rollback\s+snapshot\s+(\S+)$", re.I), "snapshot_rollback.sh"),
+    (re.compile(r"^bios\s+backup(?:\s+(\S+))?$", re.I), "bios_backup.sh"),
+    (re.compile(r"^firmware\s+update\s+(.+)$", re.I), "firmware_safe_update.sh"),
+    (re.compile(r"^set\s+nvidia\s+power\s+to\s+(\d+)[wW]$", re.I), "gpu_nvidia_power.sh"),
+    (re.compile(r"^set\s+amd\s+power\s+to\s+(\d+)[wW]$", re.I), "gpu_amd_power.sh"),
+    (re.compile(r"^(enable|disable)\s+bluetooth$", re.I), "rfkill_bt.sh"),
+    (re.compile(r"^(enable|disable)\s+camera$", re.I), "camera_toggle.sh"),
+    (re.compile(r"^set\s+fan\s+to\s+(\d+)%$", re.I), "fan_pwm.sh"),
+]
+
+SAFE_ALLOWLIST = {
+    "rfkill_toggle.sh",
+    "set_hostname.sh",
+    "cpu_governor.sh",
+    "snapshot_create.sh",
+    "snapshot_rollback.sh",
+    "bios_backup.sh",
+    "firmware_safe_update.sh",
+    "gpu_nvidia_power.sh",
+    "gpu_amd_power.sh",
+    "rfkill_bt.sh",
+    "camera_toggle.sh",
+    "fan_pwm.sh",
+}
+
+def plan_and_execute(jsonlog, text):
+    t = text.strip()
+    metrics["commands_total"] += 1
+    if t.lower() in COMMANDS:
+        helper, argb = COMMANDS[t.lower()]
+        if helper not in SAFE_ALLOWLIST:
+            log_json(jsonlog, "warn", "blocked_helper", helper=helper)
+            return
+        run_helper(jsonlog, helper, argb(t))
+        return
+    for pat, helper in RE_PATTERNS:
+        m = pat.match(t)
+        if not m:
+            continue
+        if helper not in SAFE_ALLOWLIST:
+            log_json(jsonlog, "warn", "blocked_helper", helper=helper)
+            return
+        groups = list(m.groups())
+        if helper == "rfkill_bt.sh" and groups:
+            groups[0] = "on" if groups[0].lower().startswith("e") else "off"
+        if helper == "camera_toggle.sh" and groups:
+            groups[0] = "on" if groups[0].lower().startswith("e") else "off"
+        run_helper(jsonlog, helper, [g for g in groups if g])
+        return
+    metrics["commands_unrecognized"] += 1
+    log_json(jsonlog, "info", "unrecognized_command", text=t)
+
+
+def main():
+    os.makedirs(LOG_DIR, exist_ok=True)
+    json_log_path = f"{LOG_DIR}/ai_actions.jsonl"
+    metrics_path = f"{LOG_DIR}/metrics.json"
+    # Prepare control socket
+    sock_dir = os.path.dirname(SOCKET_PATH)
+    os.makedirs(sock_dir, exist_ok=True)
+    try:
+        os.unlink(SOCKET_PATH)
+    except FileNotFoundError:
+        pass
+    ctl = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    ctl.bind(SOCKET_PATH)
+    os.chmod(SOCKET_PATH, 0o666)
+
+    # Kernel netlink for heartbeats
+    nl = netlink_socket()
+    try:
+        send_msg(nl, b"achraxd:ready")
+    except Exception:
+        pass
+
+    with open(json_log_path, "a", buffering=1) as jsonlog:
+        log_json(jsonlog, "info", "daemon_start")
+        while True:
+            try:
+                # non-blocking poll order: prefer control socket
+                ctl.settimeout(1.0)
+                try:
+                    data = ctl.recv(8192)
+                    if data:
+                        text = data.decode(errors="replace").strip()
+                        log_json(jsonlog, "debug", "unix_message", msg=text)
+                        plan_and_execute(jsonlog, text)
+                        with open(metrics_path, "w") as mp:
+                            json.dump({"ts": now_iso(), **metrics}, mp)
+                        continue
+                except socket.timeout:
+                    pass
+                # Pump kernel netlink for heartbeats (optional)
+                nl.settimeout(0.001)
+                try:
+                    msg = recv_msg(nl)
+                    if msg:
+                        log_json(jsonlog, "debug", "kernel_message", msg=msg)
+                except Exception:
+                    pass
+            except KeyboardInterrupt:
+                log_json(jsonlog, "info", "daemon_stop")
+                break
+            except Exception as e:
+                log_json(jsonlog, "error", "recv_error", error=str(e))
+                time.sleep(0.5)
+
+if __name__ == "__main__":
+    main()
+
+
